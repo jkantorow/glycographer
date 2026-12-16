@@ -260,20 +260,22 @@ def draw_mapped_surface(rec_name: str, map_name: str,
     return ramp_name
 
 @cmd.extend
-def show_hotspots(map_dx: str, top_n=15, level=None, min_voxels=3,
-                  min_persistence=None, smooth_sigma=None):
+def show_hotspots(map_dx: str, top_n=15, q=0.10, alpha=0.2, rank_by='mass',
+                  level=None, min_voxels=3, min_persistence=None,
+                  smooth_sigma=None):
     '''
-    Segment a map into discrete hotspots and mark each ranked centroid as a
-    labeled pseudoatom sphere (rank 1 = most persistent). Prints the ranked
-    hotspot table (peak/mean energy, persistence, size, world-space centroid).
+    Segment a map into discrete hotspots and mark each one's deepest voxel as a
+    labeled pseudoatom sphere (rank 1 = highest mass). Prints the ranked
+    hotspot table (peak/mean energy, mass, persistence, size, position).
 
-    Hotspots come from persistence-ranked local minima + a marker-controlled
-    watershed (analysis.find_hotspots). A near-global scan has many small
-    favorable micro-pockets, so the interactive default caps the display to the
-    top_n=15 most persistent sites. smooth_sigma defaults to None on purpose:
-    these Boltzmann maps are already smooth, and smoothing balloons the basins
-    and pulls peaks toward zero. To narrow further, raise min_persistence or
-    lower top_n; to see everything, set top_n=None.
+    Hotspots come from analysis.find_hotspots: contour at the map's own q
+    quantile, minima-seeded watershed, persistence merge at alpha, ranked by
+    integrated depth ('mass'). See that function for the definition, the
+    parameter choices and the measured failure modes. A near-global scan
+    resolves 10^2 regions, so the interactive default caps the display to the
+    top_n=15. smooth_sigma defaults to None on purpose: these Boltzmann maps
+    are already smooth, and smoothing balloons the basins and pulls peaks
+    toward zero. To see everything, set top_n=None.
     '''
     from glycographer.map import VolMap
     from glycographer.analysis import find_hotspots
@@ -286,7 +288,8 @@ def show_hotspots(map_dx: str, top_n=15, level=None, min_voxels=3,
     smooth_sigma = float(smooth_sigma) if smooth_sigma not in (None, 'None', '') else None
 
     volmap = VolMap.from_dx(map_dx)
-    df = find_hotspots(volmap, level=level, min_voxels=min_voxels,
+    df = find_hotspots(volmap, q=float(q), alpha=float(alpha), rank_by=rank_by,
+                       level=level, min_voxels=min_voxels,
                        min_persistence=min_persistence, top_n=top_n,
                        smooth_sigma=smooth_sigma)
     map_name = _obj_name(map_dx, '.dx')
@@ -323,8 +326,8 @@ def show_hotspot_residues(map_dx: str, receptor_pdb: str, rank=1, radius=4.0,
     residues line hotspot N of this probe" -- the design-guidance view.
 
     Uses the same interactive segmentation defaults as show_hotspots
-    (top_n=15, smooth_sigma=None) so attribution runs on the significant sites,
-    not every watershed basin.
+    (top_n=15, smooth_sigma=None) so attribution runs on the highest-ranked
+    sites, not every hotspot.
     '''
     from glycographer.map import VolMap
     from glycographer.analysis import attribute_hotspots_to_residues

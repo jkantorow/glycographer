@@ -97,10 +97,23 @@ is **consensus surface + per-probe contour cages** (1c) in the same scene.
 ### 1e. Identify and rank hotspots
 
 ```
-show_hotspots  maps/1o7v-Man_boltzmann_b0p5.dx
-# drops ranked, labeled spheres at hotspot centroids and prints the table:
-#   rank  peak_value  mean_value  n_voxels  volume_A3   x     y     z
+show_hotspots  maps/1o7v-Man_boltzmann_b0p3.dx
+# drops ranked, labeled spheres at each hotspot's deepest voxel and prints:
+#   rank  peak_value  mean_value  depth  mass  persistence  n_voxels  volume_A3  x y z
 ```
+
+A hotspot is defined by `analysis.find_hotspots`: contour at the map's own
+`q`-quantile of occupied voxels (default 10 %), minima-seeded watershed, merge
+basins separated by a ridge shallower than `alpha * (d_max - d_level)` (default
+alpha = 0.2), drop basins under `min_voxels`, rank by `mass` (integrated depth
+below the contour). The thresholds are per-probe quantiles on purpose: REF15
+interaction energy carries an apolar-content offset, so a shared absolute REU
+level is not comparable across probes. **Use the b0p3 map for detection** — the
+softest Boltzmann map ranks crystal sites best. The definition, the parameter
+choices and the measured failure modes are in
+`Glycographer Paper/analysis/hotspot-definition/HOTSPOT_DEFINITION_16dec26.md`.
+Do not rank by `persistence`: on these sparse maps an undersampled one-pose
+island is maximally persistent, and it is the worst of the four statistics.
 
 Attribute a hotspot to the receptor residues lining it:
 
@@ -218,7 +231,7 @@ Open the resulting `.pse` locally to render final figures interactively; the
 | Module | Role |
 |---|---|
 | `glycographer/map.py` | `GridSpec`, `Mapper` subclasses, `VolMap`, `ConsensusMap` |
-| `glycographer/analysis.py` | pure numpy/pandas: `map_stats`, `choose_contour_levels`, `component_sweep`, `find_hotspots`, `attribute_hotspots_to_residues`, interface aggregation |
+| `glycographer/analysis.py` | pure numpy/pandas: `map_stats`, `choose_contour_levels`, `component_sweep`, `find_hotspots`, `annotate_hotspots`, `hotspot_points`, `attribute_hotspots_to_residues`, `rank_probes_at_site`, interface aggregation |
 | `glycographer/colors.py` | SNFG colors, `color_by_magnitude`, colorblind-safe `probe_palette` |
 | `glycographer/vis.py` | all PyMOL commands/recipes (imports analysis + colors) |
 | `scripts/utils/map_ensembles.py` | CLI: poses → maps + manifest |

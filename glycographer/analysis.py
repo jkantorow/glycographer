@@ -877,8 +877,9 @@ def choose_contour_levels(volmap, n=4, mode='absolute', step=1.0,
     return (kept, kept_q) if return_quantiles else kept
 
 
-_HOTSPOT_COLS = ['rank', 'label_id', 'peak_value', 'mean_value', 'persistence',
-                 'n_voxels', 'volume_A3', 'x', 'y', 'z']
+_HOTSPOT_COLS = ['rank', 'label_id', 'peak_value', 'mean_value', 'depth', 'mass',
+                 'persistence', 'n_voxels', 'volume_A3', 'x', 'y', 'z',
+                 'cx', 'cy', 'cz']
 
 # Face-connectivity (6-neighbour) offsets for the persistence sweep.
 _NEIGHBOR_OFFSETS = ((1, 0, 0), (-1, 0, 0), (0, 1, 0),
@@ -892,7 +893,7 @@ def _voxel_size(volmap):
             else float(volmap.spacing))
 
 
-def _minima_persistence(field, mask):
+def _minima_persistence(field, mask, return_merge=False):
     '''
     Topological persistence of the local minima of a favorable field.
 
@@ -903,24 +904,37 @@ def _minima_persistence(field, mask):
     saddle). This is 0-D persistent homology of the sublevel sets: it measures
     how deep a minimum is before it merges into a more favorable neighbor --
     i.e. the contour-depth interval over which it survives as a *separate*
-    site. That is the formal version of the by-hand "diamonds within diamonds
-    until they merge" ranking, and it distinguishes a real isolated pocket
-    (high persistence) from a shallow dimple on the flank of a deeper basin
-    (low persistence) even when the dimple's absolute value is very negative.
+    site.
 
     Depth here is favorability = -field (positive, larger = more favorable).
 
+    What persistence is and is not good for here
+    --------------------------------------------
+    Persistence answers "is this a site of its own, or a dimple on the flank of
+    a deeper one". That makes it the right criterion for *segmentation* (see
+    find_hotspots, which merges basins below a persistence threshold). It is
+    NOT a good significance score on these maps, and validation shows it is the
+    worst of the candidates tried: a Boltzmann probe map is sparse (only voxels
+    a pose touched are occupied), so a one-pose island that touches nothing
+    else never merges and is handed its *full* depth as persistence, while the
+    many minima inside a real, densely sampled binding site merge into each
+    other almost immediately and are handed very little. Ranking by persistence
+    therefore promotes undersampled noise and demotes the sites.
+
     Returns
     -------
-    (seeds, persistence, depth)
+    (seeds, persistence, depth[, merged_into])
         seeds : (K, 3) int array, one seed voxel index per local minimum.
         persistence : (K,) float, depth-until-merge of each minimum.
         depth : (K,) float, the seed's own favorability (-field at the seed).
+        merged_into : (K,) int, only with return_merge=True -- the index of the
+            basin this one merged into, or -1 if it never merged.
     '''
     fav = -np.asarray(field, dtype=float)          # favorable -> positive depth
     coords = np.argwhere(mask)
     if coords.shape[0] == 0:
-        return np.empty((0, 3), int), np.empty(0), np.empty(0)
+        out = (np.empty((0, 3), int), np.empty(0), np.empty(0))
+        return out + (np.empty(0, int),) if return_merge else out
 
     order = np.argsort(-fav[mask])                 # deepest first
     coords = coords[order]
@@ -929,7 +943,7 @@ def _minima_persistence(field, mask):
 
     comp = np.full(shape, -1, dtype=np.int64)      # component id per voxel
     parent, birth, seed = [], [], []               # union-find state per root
-    persistence = {}
+    persistence, merged = {}, {}
 
     def find(x):
         while parent[x] != x:
@@ -954,6 +968,7 @@ def _minima_persistence(field, mask):
             for r in roots:
                 if r != survivor:
                     persistence[r] = birth[r] - v  # shallower basin dies here
+                    merged[r] = survivor
                     parent[r] = survivor
 
     n = len(parent)
@@ -961,126 +976,233 @@ def _minima_persistence(field, mask):
     # Surviving basins never merged -> persist over their full depth.
     pers = np.array([persistence.get(r, birth[r]) for r in range(n)])
     depth = np.asarray(birth, dtype=float)
-    return seeds, pers, depth
+    if not return_merge:
+        return seeds, pers, depth
+    into = np.array([merged.get(r, -1) for r in range(n)], dtype=int)
+    return seeds, pers, depth, into
 
 
-def find_hotspots(volmap, level=None, min_voxels=3, min_persistence=None,
-                  top_n=None, smooth_sigma=None, connectivity=1,
-                  return_labels=False):
+def _merge_shallow_basins(persistence, merged_into, tau):
     '''
-    Segment a volume map into discrete hotspots and rank them by persistence.
+    Collapse every minimum whose persistence is below ``tau`` into the basin it
+    merged into, transitively; return the surviving root index of each minimum.
 
-    Single-threshold connected-component labeling is unsuitable for a
-    near-global probe scan: the favorable region is a continuous shell over the
-    receptor, so thresholding merges every pocket connected by a favorable ridge
-    into one surface-spanning blob. Instead this:
+    This is standard topological simplification of the watershed: the merge
+    tree built by _minima_persistence is cut at height tau, so two minima end
+    up in the same hotspot exactly when the ridge between them is shallower
+    than tau. Shallow basins are processed first so chains resolve in one pass.
+    '''
+    n = len(persistence)
+    root = np.arange(n)
+    for r in np.argsort(persistence):
+        if persistence[r] < tau and merged_into[r] >= 0:
+            root[r] = merged_into[r]
+    for r in range(n):                              # path compression
+        x, guard = r, 0
+        while root[x] != x and guard < n:
+            x = root[x]; guard += 1
+        root[r] = x
+    return root
 
-      1. finds the local minima of the favorable field and their topological
-         persistence (_minima_persistence),
-      2. uses *all* the minima as markers for a marker-controlled watershed
-         (skimage), which splits the favorable region into one basin per
-         minimum -- separating pockets that share a ridge and keeping each
-         basin tight (bounded by its neighbours),
-      3. filters the resulting basins by size and persistence and ranks them.
 
-    Significance filtering is applied to the basins, NOT to the markers: pruning
-    markers before the watershed would let the few survivors flood the entire
-    favorable region into a handful of giant basins (the very pathology this
-    replaces). All minima seed the flood; ``min_persistence`` then decides which
-    basins to report.
+def find_hotspots(volmap, q=0.10, alpha=0.2, min_voxels=3, rank_by='mass',
+                  level=None, top_n=None, min_persistence=None,
+                  smooth_sigma=None, connectivity=1, return_labels=False):
+    '''
+    Segment a probe map into discrete, ranked binding hotspots.
 
-    Each hotspot carries its peak (most favorable) and mean voxel value, its
-    persistence (depth-until-merge -- the significance score), its size in
-    voxels and cubic Angstroms, and the world-space centroid (x, y, z). Rows are
-    ranked by persistence (rank 1 = most persistent/robust site), which reflects
-    "deep AND separate" rather than raw depth alone. ``label_id`` is the basin
-    id in the returned label array.
+    This is the quantitative replacement for reading isocontours by eye. The
+    definition has four parts, each with a reason and each validated against
+    the crystal complexes of 1o7v, 2hrl, the DC-SIGN tetramer and 1PMH (see
+    `Glycographer Paper/analysis/hotspot-definition/`):
+
+    1. **Threshold** -- a voxel is a candidate if its value is below the
+       ``q``-quantile of the *same map's* occupied (value < 0) voxels; default
+       q = 0.10, i.e. the deepest 10%. A per-probe quantile is the only
+       probe-neutral threshold available: REF15 interaction energy carries a
+       systematic offset with the probe's apolar-carbon content (~1.6 REU at
+       the median, ~3.9 REU at the best pose for size-matched monosaccharides),
+       so a shared absolute REU level silently applies a stricter cut to
+       polyols than to fucose or GlcNAc. The usual 0.1-0.5% display contour is
+       far too tight to *detect* with: validated sites routinely sit at
+       1.4-2.2% of their own probe's distribution and simply vanish from the
+       candidate list. Pass ``level`` to override with an absolute REU cut
+       (not recommended across probes).
+
+    2. **Segmentation** -- minima-seeded watershed inside the thresholded mask,
+       followed by a persistence merge: two basins are the same hotspot when
+       the ridge between them is shallower than ``tau``, with
+       ``tau = alpha * (d_max - d_level)``, where d_max is the depth of the
+       deepest voxel in the map and d_level the depth of the threshold. Scaling
+       tau to the map's own contour-to-minimum range keeps it probe-neutral.
+       Plain connected components at a loose contour bleed neighbouring sites
+       into one blob whose deepest point can be 10-18 A from the real site; the
+       unmerged watershed goes the other way and cuts a map into thousands of
+       micro-basins. alpha ~ 0.1-0.3 is a broad plateau; 0.2 is the default.
+
+    3. **Minimum size** -- basins smaller than ``min_voxels`` voxels are
+       dropped (default 3, i.e. 3 A^3 at 1 A spacing). Deliberately permissive:
+       a validated site can be as small as 8 voxels.
+
+    4. **Ranking** -- by ``rank_by``, default ``'mass'``:
+         mass        sum over the hotspot's voxels of (level - value), the
+                     integrated depth below the contour. Because one pose
+                     stamps roughly one heavy-atom count of voxels at its own
+                     interaction energy, mass is approximately "how much
+                     favorable energy density distinct poses deposited here",
+                     which is what the by-hand "biggest, darkest blob" reading
+                     was reaching for. It is the beta -> 0 limit of a
+                     log-sum-exp over the hotspot's voxels.
+         n_voxels    apparent volume alone; performs within noise of mass.
+         depth       the single deepest voxel. Validation says this is clearly
+                     worse: depth and volume disagree badly, and a site can
+                     hold the map's deepest voxel yet be unremarkable in extent
+                     (and vice versa).
+         persistence worst of the four -- see _minima_persistence for why.
 
     Parameters
     ----------
-    level : float, optional
-        Restrict segmentation to voxels with value < level. Default None uses
-        all favorable (value < 0) voxels; set a negative level to focus on the
-        tail.
+    volmap : VolMap
+        Probe map, favorable = negative, 0.0 = unoccupied.
+    q : float
+        Quantile of the map's own occupied voxels used as the contour.
+        Ignored when ``level`` is given.
+    alpha : float
+        Persistence merge threshold as a fraction of (deepest voxel depth -
+        contour depth).
     min_voxels : int
-        Drop basins smaller than this many voxels.
-    min_persistence : float, optional
-        Drop basins whose persistence is below this (favorability units, i.e.
-        positive REU-like depth). None keeps all.
+        Drop hotspots smaller than this.
+    rank_by : {'mass', 'n_voxels', 'depth', 'persistence'}
+    level : float, optional
+        Absolute (negative) contour level, overriding ``q``.
     top_n : int, optional
-        Keep only the ``top_n`` most persistent basins after filtering. On a
-        near-global scan the surface has many small favorable micro-pockets, so
-        capping to the most persistent handful is usually how you get a
-        readable shortlist. None keeps all.
+        Keep only the top ``top_n`` rows after ranking.
+    min_persistence : float, optional
+        Additionally drop hotspots whose persistence is below this.
     smooth_sigma : float, optional
-        Gaussian pre-smoothing (voxels). Leave None for these Boltzmann maps:
-        they are already smooth, and smoothing flattens ridges, which balloons
-        each watershed catchment and pulls peaks toward zero. Use a small value
-        only for visibly noisy fields.
+        Gaussian pre-smoothing (voxels). Leave None for Boltzmann maps: they
+        are already smooth, and smoothing flattens ridges, balloons catchments
+        and pulls peaks toward zero.
     connectivity : int
-        Voxel connectivity for the watershed (1 = faces/6-neighbour,
-        3 = full/26-neighbour).
+        Watershed voxel connectivity (1 = faces, 3 = full 26-neighbour).
+    return_labels : bool
+        Also return the (nx, ny, nz) integer label array (0 = background).
 
     Returns
     -------
-    pd.DataFrame with columns:
-        rank, label_id, peak_value, mean_value, persistence, n_voxels,
-        volume_A3, x, y, z
-    If return_labels=True, returns (df, labels) with the (nx, ny, nz) integer
-    basin-label array (0 = background / non-favorable).
+    pd.DataFrame with columns
+        rank, label_id, peak_value, mean_value, depth, mass, persistence,
+        n_voxels, volume_A3, x, y, z, cx, cy, cz
+    where (x, y, z) is the world-space position of the hotspot's deepest voxel
+    -- the point to mark and the point validation scores -- and (cx, cy, cz) is
+    the voxel centroid. ``df.attrs`` carries 'level' and 'tau'.
+
+    Known failure modes (measured, not hypothetical)
+    ------------------------------------------------
+    * Broad, buried apolar crevices outrank shallow solvent-exposed glycan
+      grooves. On 1PMH the Trp-lined native groove lands at rank 3-8, behind an
+      Ala/Leu/Phe pocket 12 A away and a Leu/Met/Val/Ile crevice 18 A away, and
+      it comes out split into two hotspots (Trp23/Trp113 and Trp60/Gln165)
+      rather than one. Normalizing mass or depth per contacting atom was tried
+      as a fix and made the ranking worse.
+    * On 1o7v the map reproduces the known mis-prediction: the Arg92 pocket is
+      rank 1 of 173 for the sialic-acid monosaccharide while the
+      crystallographic Arg124 site is rank 5 (for sia26nag the order flips --
+      Arg124 rank 2, Arg92 rank 3).
+    * On the DC-SIGN tetramer, measured against the CRD-C binding Ca2+ itself:
+      fuc13nag ranks it 2 of 94 and fucose 12 of 54, the oligomannosides 25-57,
+      and monomannose, galactose and GlcNAc have no hotspot peak within 9 A of
+      the ion. The mannosides' best signal is the Phe313/Asn311 patch ~9.7 A
+      away.
+    * About a third of a crystal ligand's monosaccharide residues sit on a
+      top-10 hotspot (0.29 over the benchmark). Finding the site is much easier
+      than placing every residue in it.
+    * Ranking the same hotspots by nothing but the number of aromatic
+      side-chain atoms lining them does as well as any map-derived statistic on
+      this benchmark. Treat the aromatic count (annotate_hotspots) as context,
+      never as a ranking term -- it carries no probe information.
     '''
     from skimage.segmentation import watershed
 
     field = _favorable_field(volmap, smooth_sigma)
-    thr = 0.0 if level is None else float(level)
-    mask = field < thr
     empty = pd.DataFrame(columns=_HOTSPOT_COLS)
+    fav = field[field < 0]
+    if fav.size == 0:
+        return (empty, np.zeros(field.shape, int)) if return_labels else empty
+
+    thr = float(np.quantile(fav, q)) if level is None else float(level)
+    mask = field < thr
     if not mask.any():
         return (empty, np.zeros(field.shape, int)) if return_labels else empty
 
-    seeds, pers, _ = _minima_persistence(field, mask)
+    seeds, pers, depth, into = _minima_persistence(field, mask, return_merge=True)
     if seeds.shape[0] == 0:
         return (empty, np.zeros(field.shape, int)) if return_labels else empty
 
-    # Marker-controlled watershed from ALL minima (see docstring): pruning
-    # markers first would let survivors flood the whole favorable region.
+    tau = float(alpha) * (-float(field.min()) + thr)   # alpha * (d_max - d_level)
+    root = _merge_shallow_basins(pers, into, max(tau, 0.0))
+
     markers = np.zeros(field.shape, dtype=np.int64)
     markers[seeds[:, 0], seeds[:, 1], seeds[:, 2]] = np.arange(1, len(seeds) + 1)
     structure = ndimage.generate_binary_structure(3, connectivity)
-    labels = watershed(field, markers=markers, mask=mask, connectivity=structure)
+    micro = watershed(field, markers=markers, mask=mask, connectivity=structure)
+    lut = np.zeros(len(seeds) + 1, dtype=np.int64)
+    lut[1:] = root + 1                                 # micro-basin -> hotspot
+    labels = lut[micro]
 
-    idx = np.arange(1, len(seeds) + 1)
-    sizes = np.bincount(labels.ravel(), minlength=len(seeds) + 1)[1:]
-    peaks = ndimage.minimum(field, labels, idx)
-    means = ndimage.mean(field, labels, idx)
+    idx = np.unique(labels)
+    idx = idx[idx > 0]
+    if idx.size == 0:
+        return (empty, labels) if return_labels else empty
+
+    sizes = np.bincount(labels.ravel(), minlength=int(labels.max()) + 1)[idx]
+    peaks = np.asarray(ndimage.minimum(field, labels, idx), dtype=float)
+    means = np.asarray(ndimage.mean(field, labels, idx), dtype=float)
+    mins = np.asarray(ndimage.minimum_position(field, labels, idx),
+                      dtype=int).reshape(-1, 3)
+    mass = np.asarray(ndimage.sum(np.clip(thr - field, 0, None), labels, idx),
+                      dtype=float)
     coms = np.atleast_2d(ndimage.center_of_mass(np.ones(field.shape), labels, idx))
 
     origin = np.asarray(volmap.origin, dtype=float)
     v = _voxel_size(volmap)
-    centers = origin + (coms + 0.5) * v            # cell lower corner + half
-
     df = pd.DataFrame({
         'label_id': idx,
-        'peak_value': np.asarray(peaks, dtype=float),
-        'mean_value': np.asarray(means, dtype=float),
-        'persistence': np.asarray(pers, dtype=float),
+        'peak_value': peaks,
+        'mean_value': means,
+        'depth': -peaks,
+        'mass': mass,
+        'persistence': pers[idx - 1],
         'n_voxels': sizes.astype(int),
         'volume_A3': sizes.astype(float) * (v ** 3),
-        'x': centers[:, 0], 'y': centers[:, 1], 'z': centers[:, 2],
+        'x': origin[0] + (mins[:, 0] + 0.5) * v,
+        'y': origin[1] + (mins[:, 1] + 0.5) * v,
+        'z': origin[2] + (mins[:, 2] + 0.5) * v,
+        'cx': origin[0] + (coms[:, 0] + 0.5) * v,
+        'cy': origin[1] + (coms[:, 1] + 0.5) * v,
+        'cz': origin[2] + (coms[:, 2] + 0.5) * v,
     })
-    df = df[df['n_voxels'] >= min_voxels]
+
+    df = df[df['n_voxels'] >= int(min_voxels)]
     if min_persistence is not None:
         df = df[df['persistence'] >= float(min_persistence)]
-    df = df.sort_values('persistence', ascending=False)
+    if rank_by not in ('mass', 'n_voxels', 'depth', 'persistence'):
+        raise ValueError(f"Unknown rank_by {rank_by!r}; choose 'mass', "
+                         "'n_voxels', 'depth' or 'persistence'.")
+    df = df.sort_values(rank_by, ascending=False, kind='mergesort')
     if top_n is not None:
         df = df.head(int(top_n))
     df = df.reset_index(drop=True)
     df.insert(0, 'rank', np.arange(1, len(df) + 1))
     df.attrs['level'] = thr
+    df.attrs['tau'] = tau
+    df.attrs['rank_by'] = rank_by
     return (df, labels) if return_labels else df
 
 
-def attribute_hotspots_to_residues(volmap, receptor_pdb, level=None,
+
+def attribute_hotspots_to_residues(volmap, receptor_pdb, q=0.10, alpha=0.2,
+                                   rank_by='mass', level=None,
                                    min_voxels=3, min_persistence=None,
                                    top_n=None, radius=4.0, smooth_sigma=None,
                                    selection='not name *H*'):
@@ -1100,10 +1222,10 @@ def attribute_hotspots_to_residues(volmap, receptor_pdb, level=None,
         The probe map to segment (favorable = negative).
     receptor_pdb : str
         Receptor structure the map was built around.
-    level, min_voxels, min_persistence, top_n, smooth_sigma
-        Passed through to find_hotspots for segmentation. Set top_n (and/or
-        min_persistence) to attribute only the most significant sites rather
-        than every watershed basin.
+    q, alpha, rank_by, level, min_voxels, min_persistence, top_n, smooth_sigma
+        Passed through to find_hotspots for segmentation and ranking. Set
+        top_n to attribute only the highest-ranked sites rather than every
+        hotspot.
     radius : float
         A receptor atom lines a hotspot if within this distance (A) of any of
         the hotspot's voxels.
@@ -1121,7 +1243,8 @@ def attribute_hotspots_to_residues(volmap, receptor_pdb, level=None,
 
     cols = ['hotspot_rank', 'peak_value', 'chain', 'resid', 'resname',
             'min_dist', 'n_atoms']
-    df, labels = find_hotspots(volmap, level=level, min_voxels=min_voxels,
+    df, labels = find_hotspots(volmap, q=q, alpha=alpha, rank_by=rank_by,
+                               level=level, min_voxels=min_voxels,
                                min_persistence=min_persistence, top_n=top_n,
                                smooth_sigma=smooth_sigma, return_labels=True)
     if df.empty:
@@ -1170,6 +1293,229 @@ def attribute_hotspots_to_residues(volmap, receptor_pdb, level=None,
     out.attrs['radius'] = radius
     return out
 
+
+
+def hotspot_points(volmap, labels, label_id):
+    '''
+    World-space centers of the voxels belonging to one hotspot.
+
+    Mostly for geometry: lining-residue attribution, writing a sub-map, or
+    measuring a hotspot's reach. It is NOT the anchor to hand
+    rank_probes_at_site -- a hotspot can be 150 voxels across, and every probe
+    then overlaps it trivially. Pass the hotspot *row* instead (its deepest
+    voxel), or the feature you care about such as a metal ion. Measured on the
+    DC-SIGN Ca2+ hotspot of the fucose map (10 probes), anchoring on all 23 of
+    its voxels puts the biggest probe first and fucose 6th; on its peak voxel
+    fucose rises to 3rd; on the ion itself the order is
+    fuc13nag > fuc > oligomannoses > nag12man > man > gal > nag, which is the
+    experimentally correct one.
+    '''
+    ijk = np.argwhere(np.asarray(labels) == int(label_id))
+    origin = np.asarray(volmap.origin, dtype=float)
+    return origin + (ijk + 0.5) * _voxel_size(volmap)
+
+
+def annotate_hotspots(volmap, labels, hotspots, receptor_pdb, radius=4.5,
+                      selection='not name *H*'):
+    '''
+    Add receptor-context columns to a find_hotspots table.
+
+    For every hotspot, the receptor heavy atoms within ``radius`` of any of its
+    voxels are counted and split by chemistry:
+
+        n_contact    contacting receptor heavy atoms
+        n_polar      of those, N or O
+        polar_frac   n_polar / n_contact
+        n_aromatic   side-chain ring atoms of TRP/TYR/PHE/HIS (CB and backbone
+                     excluded)
+        burial       mean number of receptor heavy atoms within 8 A of a
+                     hotspot voxel
+
+    These are context for reading a hotspot, deliberately NOT ranking terms.
+    On the four-receptor benchmark, sorting the same hotspots by n_aromatic
+    alone -- with the map values thrown away entirely -- recovers the
+    crystallographic site at least as well as any map-derived statistic
+    (median rank 2 vs 5). That is a statement about carbohydrate sites being
+    aromatic-lined, not about the probe: an aromatic-weighted score would
+    report the same ranking for every probe on a receptor and would score a
+    site the probe never visits. Report these columns, rank on the map.
+    '''
+    import MDAnalysis as mda
+    from scipy.spatial import cKDTree
+
+    aromatic_res = {'TRP', 'TYR', 'PHE', 'HIS'}
+    backbone = {'N', 'CA', 'C', 'O', 'CB'}
+
+    u = mda.Universe(receptor_pdb)
+    atoms = u.select_atoms(selection)
+    names = np.array([str(n).strip() for n in atoms.names])
+    resnames = np.array([str(r).strip() for r in atoms.resnames])
+    is_polar = np.isin([n[:1] for n in names], ['N', 'O'])
+    is_arom = np.array([(r in aromatic_res) and (n not in backbone)
+                        for r, n in zip(resnames, names)])
+    tree = cKDTree(atoms.positions)
+
+    rows = []
+    for lid in hotspots['label_id']:
+        pts = hotspot_points(volmap, labels, lid)
+        touched = set()
+        for lst in tree.query_ball_point(pts, radius):
+            touched.update(lst)
+        idx = np.fromiter(touched, dtype=int)
+        n_contact = int(idx.size)
+        rows.append({
+            'n_contact': n_contact,
+            'n_polar': int(is_polar[idx].sum()) if n_contact else 0,
+            'polar_frac': float(is_polar[idx].mean()) if n_contact else 0.0,
+            'n_aromatic': int(is_arom[idx].sum()) if n_contact else 0,
+            'burial': float(np.mean([len(x) for x in
+                                     tree.query_ball_point(pts, 8.0)])),
+        })
+    out = hotspots.copy()
+    for col in ('n_contact', 'n_polar', 'polar_frac', 'n_aromatic', 'burial'):
+        out[col] = [r[col] for r in rows]
+    return out
+
+
+def rank_probes_at_site(ensembles, site, radius=4.0, beta=0.3,
+                        score_name='interaction_energy', heavy_only=True):
+    '''
+    Rank probes at one site by Boltzmann site occupancy, which is free of the
+    REF15 apolar-content offset.
+
+    The question this answers
+    -------------------------
+    "Of everything this probe does on this receptor, what fraction of its
+    bound population sits at this site?" -- i.e. where a probe goes, not how
+    tightly it binds. For every probe, poses are weighted
+    w_i = exp(-beta * E_i) / sum_j exp(-beta * E_j) over that probe's own
+    ensemble, and the occupancy is the total weight of poses placing at least
+    one heavy atom within ``radius`` of the site.
+
+    Why occupancy and not energy
+    ----------------------------
+    REF15 interaction energy carries a per-probe offset set by apolar-carbon
+    content (size-controlled on the DC-SIGN tetramer: fucose beats mannose and
+    galactose by ~3.9 REU at the best pose and ~1.6 REU at the median,
+    everywhere on the surface). Any *additive* per-probe offset cancels exactly
+    in the softmax above, because it multiplies numerator and denominator by
+    the same constant. So occupancy compares probes on a common scale that raw
+    site energy does not. On the four-receptor benchmark occupancy ordered 41
+    of 43 cognate/non-cognate probe pairs correctly; raw best site energy
+    managed 38/43, but only because in three of the four systems the cognate
+    probes also happen to be the largest and most apolar, so that number is
+    confounded. At the DC-SIGN Ca2+, the one size-controlled site, occupancy
+    gives fuc13nag > fuc > oligomannoses > nag12man > man > gal > nag -- the
+    experimentally correct order, though the man/gal/nag tail rests on 26-34
+    poses out of 5000 and should be read as "all three are weak", not as a
+    ranking among them.
+
+    What it cannot answer
+    ---------------------
+    * **Which probe binds the receptor more tightly.** Occupancy is normalized
+      within each probe's own ensemble, so it is a conditional distribution
+      over locations. A weak binder that has nowhere else to go can score a
+      higher occupancy than a strong binder with several good sites.
+    * **Anything, when the site is large relative to the probe.** A big probe
+      trivially overlaps a big site. Anchor the site tightly -- a metal ion, a
+      few native residues, or one hotspot's voxels via hotspot_points -- not a
+      whole crystal oligosaccharide. On the DC-SIGN tetramer, anchoring on the
+      full native tetramannose puts every probe at occupancy 0.36-0.59 and
+      separates nothing; anchoring on the Ca2+ recovers the correct order.
+    * **Mannose at the DC-SIGN Ca2+.** No statistic here rescues it: roughly
+      1.3 REU of the fucose/mannose gap at that ion is genuinely site-specific
+      in REF15, and the crystallographic O3+O4 bidentate chelate is never
+      sampled by any probe.
+    * The offset is only approximately additive -- it is larger in the deep
+      tail (~3.9 REU at the best pose) than at the median (~1.6 REU) -- so the
+      cancellation is good, not exact.
+
+    Parameters
+    ----------
+    ensembles : mapping {label: GlycanDockEnsemble}
+        Each needs in-memory ligand coordinates (from_poses / from_files) and
+        a scoredata frame holding ``score_name``.
+    site : array-like
+        (3,) point, (N, 3) anchor points, or anything with x/y/z columns.
+        A find_hotspots *row* (its deepest voxel) is the recommended anchor;
+        so is a metal ion or a couple of native atoms. Do not pass a whole
+        hotspot's voxels or a whole crystal oligosaccharide -- see above.
+    radius : float
+        A pose is "at the site" if any heavy atom is within this distance of
+        any anchor point.
+    beta : float
+        Boltzmann weight temperature, 1/REU. 0.3 matches the b0p3 maps; the
+        probe ordering is stable over 0.3-1.0.
+    score_name : str
+        scoredata column to weight on. Lower is better.
+    heavy_only : bool
+        Use heavy atoms only (default True).
+
+    Returns
+    -------
+    pd.DataFrame, one row per probe, ranked by occupancy (descending):
+        rank, probe, occupancy, n_site, n_total, site_fraction,
+        log_enrichment, best_ie, median_ie, delta_ie, site_percentile
+    ``delta_ie`` (best at site minus the probe's own ensemble median) is the
+    offset-corrected depth, reported for context; ``site_percentile`` is the
+    fraction of the probe's poses at least as good as its best pose here, and
+    answers "is this site unusually good *for this probe*" -- a different
+    question that ranks probes at chance (22/43 pairs) and must not be used as
+    a probe ranking.
+    '''
+    from scipy.spatial import cKDTree
+
+    anchors = site
+    if hasattr(site, 'columns'):                     # DataFrame
+        anchors = site[['x', 'y', 'z']].to_numpy(dtype=float)
+    elif hasattr(site, 'index') and not isinstance(site, np.ndarray):
+        try:                                         # Series / hotspot row
+            anchors = np.asarray([site['x'], site['y'], site['z']], dtype=float)
+        except (KeyError, TypeError):
+            anchors = np.asarray(site, dtype=float)
+    anchors = np.atleast_2d(np.asarray(anchors, dtype=float))
+    tree = cKDTree(anchors)
+
+    rows = []
+    for label, ens in ensembles.items():
+        coords = np.asarray(ens.ligand_coordinates(heavy_only=heavy_only),
+                            dtype=float)
+        energy = np.asarray(ens.scoredata[score_name], dtype=float)
+        n_models, n_atoms = coords.shape[0], coords.shape[1]
+        if len(energy) != n_models:                  # tolerate a short table
+            n = min(len(energy), n_models)
+            coords, energy, n_models = coords[:n], energy[:n], n
+        dist, _ = tree.query(coords.reshape(-1, 3))
+        at_site = (dist <= radius).reshape(n_models, n_atoms).any(axis=1)
+
+        w = np.exp(-float(beta) * (energy - energy.min()))
+        w /= w.sum()
+        occupancy = float(w[at_site].sum())
+        frac = float(at_site.mean())
+        median_ie = float(np.median(energy))
+        if at_site.any():
+            best = float(energy[at_site].min())
+            pct = float((energy <= best).mean())
+        else:
+            best, pct = np.nan, np.nan
+        rows.append({
+            'probe': label, 'occupancy': occupancy,
+            'n_site': int(at_site.sum()), 'n_total': int(n_models),
+            'site_fraction': frac,
+            'log_enrichment': (float(np.log(occupancy / frac))
+                               if occupancy > 0 and frac > 0 else np.nan),
+            'best_ie': best, 'median_ie': median_ie,
+            'delta_ie': best - median_ie if at_site.any() else np.nan,
+            'site_percentile': pct,
+        })
+
+    out = (pd.DataFrame(rows)
+             .sort_values('occupancy', ascending=False, kind='mergesort')
+             .reset_index(drop=True))
+    out.insert(0, 'rank', np.arange(1, len(out) + 1))
+    out.attrs['radius'] = radius
+    out.attrs['beta'] = beta
+    return out
 
 def plot_component_sweep(volmap, min_voxels=3, smooth_sigma=None, ax=None):
     '''
